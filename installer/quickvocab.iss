@@ -4,7 +4,7 @@
 #define MyAppVersion "2.1.0"
 #define MyAppPublisher "Quvonchbek Qosimov"
 #define MyAppExeName "QuickVocab.exe"
-#define MyAppMutex "Global\QuickVocab_SingleInstance_Mutex_v1"
+#define MyAppMutex "Local\QuickVocab_SingleInstance_Mutex_v1"
 
 [Setup]
 AppId={{9A6F2E4C-7D1B-4E8A-B3C5-2F8E9D1A4B7C}
@@ -51,9 +51,13 @@ Filename: "{app}\{#MyAppExeName}"; Description: "QuickVocab'ni ishga tushirish";
 
 [Code]
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'QuickVocab');
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', 'QuickVocab');
+    Exec('schtasks.exe', '/Delete /TN "QuickVocab-AutoStart" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
 end;

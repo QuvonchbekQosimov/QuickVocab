@@ -124,6 +124,8 @@ class HotkeyManager(QObject):
         self._registered_combos: Dict[str, str] = {}
         self._desired_combos: Dict[str, str] = {}
         self._paused = False
+        self._double_ctrl_c_enabled = False
+        self._resume_attempt = 0
         self._last_trigger = 0.0
         self._last_ctrl_c = 0.0
         self._hook_handle = None
@@ -220,27 +222,66 @@ class HotkeyManager(QObject):
                 self._registered_combos.pop(name, None)
 
     def reregister_all(self) -> Dict[str, Tuple[bool, str]]:
-        """Unregister and re-register all desired hotkeys (used after Sleep/Hibernate wake)."""
+        """Unregister and re-register all desired hotkeys + refresh LL hook (Sleep/Hibernate recovery)."""
         saved = dict(self._desired_combos)
         self.unregister()
         results: Dict[str, Tuple[bool, str]] = {}
+        failed: list[str] = []
         for action, combo in saved.items():
             if combo:
-                results[action] = self.register(combo, action=action)
-        logger.info("Hotkeys re-registered after power resume: %s", list(results.keys()))
+                ok, err = self.register(combo, action=action)
+                results[action] = (ok, err)
+                if not ok:
+                    failed.append(f"{action}={combo}: {err}")
+        if self._double_ctrl_c_enabled:
+            self.refresh_ll_hook()
+        if failed:
+            logger.warning("Hotkey recovery partial failure (attempt=%d): %s", self._resume_attempt, "; ".join(failed))
+            if self._resume_attempt < 3:
+                delay_ms = (3000, 7000, 12000)[self._resume_attempt]
+                self._resume_attempt += 1
+                self._resume_timer.start(delay_ms)
+        else:
+            self._resume_attempt = 0
+            logger.info("Hotkeys re-registered after power resume: %s", list(results.keys()))
         return results
 
     def _on_power_resume(self) -> None:
         logger.info("WM_POWERBROADCAST resume detected — scheduling hotkey recovery.")
+        self._resume_attempt = 0
         self._resume_timer.start(1000)
 
+    def ensure_alive(self) -> None:
+        """Periodic lightweight watchdog: re-register missing hotkeys and refresh LL hook."""
+        missing = [
+            (action, combo)
+            for action, combo in self._desired_combos.items()
+            if combo and action not in self._registered_combos
+        ]
+        for action, combo in missing:
+            ok, err = self.register(combo, action=action)
+            if ok:
+                logger.info("Watchdog recovered hotkey %s=%s", action, combo)
+            else:
+                logger.warning("Watchdog failed hotkey %s=%s: %s", action, combo, err)
+        if self._double_ctrl_c_enabled:
+            self.refresh_ll_hook()
+
     def set_double_ctrl_c(self, enabled: bool) -> None:
+        self._double_ctrl_c_enabled = bool(enabled)
         if sys.platform != "win32":
             return
         if enabled:
             self._install_ll_hook()
         else:
             self._remove_ll_hook()
+
+    def refresh_ll_hook(self) -> None:
+        """Reinstall WH_KEYBOARD_LL hook so Windows cannot silently drop it after timeout."""
+        if sys.platform != "win32" or not self._double_ctrl_c_enabled:
+            return
+        self._remove_ll_hook()
+        self._install_ll_hook()
 
     def _install_ll_hook(self) -> None:
         if self._hook_handle is not None:

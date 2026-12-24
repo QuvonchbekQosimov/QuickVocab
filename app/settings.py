@@ -20,7 +20,9 @@ MOD_WIN = 0x0008
 MOD_NOREPEAT = 0x4000
 
 AUTOSTART_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+STARTUP_APPROVED_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 AUTOSTART_VALUE_NAME = "QuickVocab"
+_STARTUP_APPROVED_ENABLED = bytes([0x02] + [0x00] * 11)
 
 VALID_DIRECTIONS = ("smart_en_uz", "auto_uz", "en_uz", "uz_en")
 DIRECTION_LABELS = {
@@ -244,6 +246,54 @@ def get_autostart_command() -> str:
     return f'"{sys.executable}" "{script}"'
 
 
+def _set_startup_approved(enabled: bool) -> None:
+    """Ensure Windows 11 StartupApproved\\Run marks QuickVocab enabled (or removes it)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import winreg
+
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER,
+            STARTUP_APPROVED_REG_KEY,
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as key:
+            if enabled:
+                winreg.SetValueEx(
+                    key, AUTOSTART_VALUE_NAME, 0, winreg.REG_BINARY, _STARTUP_APPROVED_ENABLED
+                )
+            else:
+                try:
+                    winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+    except OSError as exc:
+        logger.debug("Failed to update StartupApproved registry key: %s", exc)
+
+
+def is_autostart_approved() -> bool:
+    """Return True if Windows StartupApproved\\Run exists and starts with an enabled byte."""
+    if sys.platform != "win32":
+        return True
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            STARTUP_APPROVED_REG_KEY,
+            0,
+            winreg.KEY_READ,
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+            if isinstance(val, (bytes, bytearray)) and len(val) >= 1:
+                # 0x02 / 0x06 = enabled in Windows 10/11; 0x03 = disabled
+                return val[0] in (0x02, 0x06)
+            return False
+    except OSError:
+        return False
+
+
 def set_autostart(enabled: bool) -> bool:
     """Enable or disable launch on Windows startup (no admin required)."""
     if sys.platform != "win32":
@@ -266,6 +316,7 @@ def set_autostart(enabled: bool) -> bool:
                     winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
                 except FileNotFoundError:
                     pass
+        _set_startup_approved(enabled)
         return True
     except OSError as exc:
         logger.warning("Failed to update autostart registry key: %s", exc)
@@ -296,7 +347,7 @@ def get_autostart() -> bool:
 
 
 def sync_frozen_autostart(enabled: bool) -> bool:
-    """Self-heal HKCU Run key when running as frozen QuickVocab.exe.
+    """Self-heal HKCU Run + StartupApproved keys when running as frozen QuickVocab.exe.
 
     Never writes dev python.exe paths during pytest or non-frozen dev runs.
     Returns True if the registry key was written/removed, False if skipped/already synced.
@@ -307,7 +358,7 @@ def sync_frozen_autostart(enabled: bool) -> bool:
     desired = get_autostart_command()
     current = get_autostart_command_value()
     if enabled:
-        if current == desired:
+        if current == desired and is_autostart_approved():
             return False
         ok = set_autostart(True)
         if ok:

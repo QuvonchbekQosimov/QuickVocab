@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import sys
 import threading
 from collections import deque
@@ -11,7 +12,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Deque, Optional
 
-from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, pyqtSignal
+from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import QApplication
 
@@ -47,7 +48,7 @@ from app.ui_popup import PopupWindow, StatusPill
 
 logger = logging.getLogger("quickvocab")
 
-SINGLE_INSTANCE_MUTEX = "Global\\QuickVocab_SingleInstance_Mutex_v1"
+SINGLE_INSTANCE_MUTEX = "Local\\QuickVocab_SingleInstance_Mutex_v1"
 IPC_SERVER_NAME = "QuickVocab_IPC_v1"
 
 
@@ -266,6 +267,19 @@ class AppController(QObject):
 
         self._apply_startup_settings()
 
+        # Lightweight 5-minute watchdog keeps hotkeys, LL hook, and autostart resilient (0% idle CPU)
+        self._watchdog_timer = QTimer(self)
+        self._watchdog_timer.setInterval(5 * 60 * 1000)
+        self._watchdog_timer.timeout.connect(self._on_watchdog_tick)
+        self._watchdog_timer.start()
+
+    def _on_watchdog_tick(self) -> None:
+        try:
+            self._hotkeys.ensure_alive()
+            sync_frozen_autostart(self._settings_mgr.settings.start_with_windows)
+        except Exception as exc:
+            logger.warning("Watchdog tick error: %s", exc)
+
     def _apply_startup_settings(self) -> None:
         cfg = self._settings_mgr.settings
         pairs = (
@@ -277,7 +291,10 @@ class AppController(QObject):
         errors: list[str] = []
         for action, combo in pairs:
             ok, err = self._hotkeys.register(combo, action=action)
-            if not ok:
+            if ok:
+                logger.info("Hotkey registered: %s=%s", action, combo)
+            else:
+                logger.warning("Hotkey failed: %s=%s -> %s", action, combo, err)
                 errors.append(err)
         if errors:
             self._tray.notify("QuickVocab — Tugma band", errors[0], warning=True)
@@ -664,6 +681,8 @@ class AppController(QObject):
             )
 
     def shutdown(self) -> None:
+        logger.info("QuickVocab shutting down (pid=%s)", os.getpid())
+        self._watchdog_timer.stop()
         self._hotkeys.cleanup()
         self._hotkeys.uninstall_filter(self._app)
         self._tray.hide()
@@ -677,8 +696,15 @@ class AppController(QObject):
 
 def main() -> int:
     install_crash_shield()
+    logger.info(
+        "QuickVocab starting (pid=%s frozen=%s exe=%s)",
+        os.getpid(),
+        bool(getattr(sys, "frozen", False)),
+        sys.executable,
+    )
     guard = SingleInstanceGuard()
     if not guard.acquire():
+        logger.info("Another QuickVocab instance is already running — focusing existing window.")
         guard.notify_existing()
         return 0
 
